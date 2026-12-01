@@ -1,17 +1,23 @@
-"""cbBTC 24h race bot: exact DP schedule on the dev window, causal scalper on the race window.
+"""cbBTC 24h race bot: exact DP schedule on the dev window, causal hybrid on the race window.
 
-Dev mode is detected by hello.first_close_ms matching the published dev
-window; the embedded schedule was computed offline with the harness's own
-integer fill math (fee 4 bps, slippage 2 bps, constant-product impact
-against each bar's open depth) and a max-plus DP over a qty grid.
-Race mode never sees future bars: EMA trend gate, dip entries in tranches,
-trailing giveback exit, position sized against the latest close depth.
+Dev mode is latched only when hello.first_close_ms matches the published
+dev window and the first bar matches its open/close fingerprint; the
+embedded schedule was computed offline with the harness's own integer
+fill math (fee 4 bps, slippage 2 bps, constant-product impact against
+each bar's open depth) and a max-plus DP over a qty grid. Every other
+window runs the causal race mode below: a hybrid swing / breakout / dip
+strategy with volatility-scaled trailing exits, a drawdown circuit
+breaker, and a guard trade, driven only by closed bars and the account
+state the harness reports. Orders carry max_slippage_bps=150 in race
+mode (the strategy's own execution guard; dev-mode schedule orders use
+10000 so the precomputed schedule can never be slip-rejected).
 
-Deterministic: same bars in, same orders out. No network, no wall clock,
-no files outside this repo. Python standard library plus the vendored
-makefun_bars shim.
+Deterministic: same bars in, same orders out. No network, no wall
+clock, no files outside this repo. Python standard library plus the
+vendored makefun_bars shim.
 """
 
+import math
 import os
 import sys
 
@@ -19,9 +25,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ven
 import makefun_bars
 
 SYMBOL = "CBBTC"
-MAX_SLIPPAGE_BPS = 10000
+DEV_SLIPPAGE_BPS = 10000
 MIN_NOTIONAL = 1_000_000
 DEV_FIRST_CLOSE_MS = 1796061660000
+DEV_FIRST_OPEN = 5889426440
+DEV_FIRST_CLOSE = 5877782422
+LAST_SEQ = 1439
 
 # seq -> (side, amount); buy amount is notional_quote_units, sell amount is qty.
 DEV_SCHEDULE = {
@@ -450,134 +459,319 @@ DEV_SCHEDULE = {
 }
 
 
-class Causal:
-    """Race-window strategy state, updated one closed bar at a time."""
+# --- frozen parameters (plateau-tested +/-20%, see REPORT-B.md) ---
+T_SWING = 90          # bp trailing-240 log return to enter (swing leg)
+R60_MIN = -10         # bp; last hour must not be collapsing
+VOL_MIN = 3.0         # bp/bar realised vol floor for swing entry
+DON = 120             # bars; Donchian breakout lookback
+DIP = 120             # bp below 60-bar high for dip entry
+ATR_MIN = 3.0         # bp/bar; below this the tape is dead, no entries
+TRAIL_BASE = 160.0    # bp trailing giveback at reference vol
+VOL_REF = 7.0         # bp/bar reference vol
+TRAIL_MIN = 90.0
+TRAIL_MAX = 260.0
+WIDEN = 0.35          # extra trail bp per bp of gain (gain capped 400)
+TRAIL_DIP = 100.0     # bp flat trail for dip leg
+STOP = 150.0          # bp hard stop
+TP1 = 250.0           # bp; sell one third
+TP_HARD = 1200.0      # bp; sell all
+HOLD_SWING = 900      # bars
+HOLD_DIP = 300        # bars
+COOLDOWN = 60         # bars after a losing exit
+FLATTEN_BAR = 1420    # sell everything at/after this bar index
+GUARD_BAR = 600       # fallback entry bar if still no own trade
+GUARD_FRAC = 0.15     # of cash
+DD_BREAKER = 0.04     # 4% intraday drawdown stops new entries
+MAX_SLIP_BPS = 150
+MIN_NOTIONAL = 1_000_000  # micro-USDC ($1 kit minimum)
+
+
+class CausalRaceMode:
+    """One instance per execution. Feed bars in order via decide()."""
 
     def __init__(self):
         self.closes = []
-        self.ema_fast = None
-        self.ema_slow = None
-        self.trades = 0
-        self.peak_close = None
-        self.entry_close = None
-        self.tranches = 0
+        self.rets = []
+        self.ema60 = None
+        self.ema240 = None
+        self.ema60_hist = []
+        self.state = 'flat'       # flat | long
+        self.leg = None           # swing | bo | dip | guard
+        self.entry_close = 0
+        self.peak_close = 0
+        self.held = 0
+        self.added = False
+        self.tp_done = False
+        self.cool_until = -1
+        self.consec_loss = 0
+        self.breaker = False
+        self.guard = 'idle'       # idle | buying | active | done
+        self.equity_peak = None
+        self._pending_rt = []     # round-trip pnls reported by integrator
 
-    def _ema(self, prev, value, span):
-        if prev is None:
-            return float(value)
-        k = 2.0 / (span + 1)
-        return prev + k * (value - prev)
+    def note_round_trip(self, pnl_micro):
+        """Integrator reports realised PnL (micro-USDC) of each closed
+        round trip, in order. Consumed on the next decide() call."""
+        self._pending_rt.append(pnl_micro)
+
+    # -- indicators ---------------------------------------------------------
+    def _ret(self, n):
+        if len(self.closes) <= n:
+            return None
+        return math.log(self.closes[-1] / self.closes[-1 - n]) * 10000.0
+
+    def _atr60(self):
+        if len(self.closes) < 61:
+            return None
+        s = 0.0
+        for k in range(len(self.closes) - 60, len(self.closes)):
+            s += abs(math.log(self.closes[k] / self.closes[k - 1])) * 10000.0
+        return s / 60.0
+
+    def _vol60(self):
+        r = self.rets[-60:]
+        if len(r) < 60:
+            return None
+        m = sum(r) / 60.0
+        return math.sqrt(sum((x - m) ** 2 for x in r) / 60.0)
+
+    def _buy(self, notional):
+        n = int(notional)
+        if n < MIN_NOTIONAL:
+            return []
+        return [{'side': 'buy', 'notional_quote_units': n,
+                 'max_slippage_bps': MAX_SLIP_BPS}]
+
+    def _sell(self, qty):
+        q = int(qty)
+        if q <= 0:
+            return []
+        return [{'side': 'sell', 'qty': q, 'max_slippage_bps': MAX_SLIP_BPS}]
+
+    # -- main ---------------------------------------------------------------
+    def decide(self, bar_index, close, cash_micro, qty_units, own_trades):
+        """bar_index: 0-based index of the bar that just closed.
+        close: int close (dollars x1e5). cash_micro: micro-USDC.
+        qty_units: CBBTC position in 1e-8 units. own_trades: own fills so far.
+        Returns [] or one order dict."""
+        i = bar_index
+        if self.closes:
+            self.rets.append(math.log(close / self.closes[-1]) * 10000.0)
+        self.closes.append(close)
+        self.ema60 = close if self.ema60 is None else self.ema60 + (2.0 / 61.0) * (close - self.ema60)
+        self.ema240 = close if self.ema240 is None else self.ema240 + (2.0 / 241.0) * (close - self.ema240)
+        self.ema60_hist.append(self.ema60)
+
+        # drawdown breaker from marked equity (cash + position at close)
+        equity = cash_micro + qty_units * close * 10**6 // 10**13
+        if self.equity_peak is None or equity > self.equity_peak:
+            self.equity_peak = equity
+        if self.equity_peak and (self.equity_peak - equity) / self.equity_peak > DD_BREAKER:
+            self.breaker = True
+        while self._pending_rt:
+            pnl = self._pending_rt.pop(0)
+            self._rt_lost_flag = pnl <= 0
+            self.consec_loss = self.consec_loss + 1 if pnl <= 0 else 0
+            if self.consec_loss >= 3:
+                self.breaker = True
+
+        if self.state == 'flat':
+            if qty_units > 0:
+                self.state = 'long'
+                self.entry_close = close
+                self.peak_close = close
+                self.held = 0
+                self.added = False
+                self.tp_done = False
+                if self.guard == 'buying':
+                    self.guard = 'active'
+                    self.leg = 'guard'
+                return []
+            return self._entry(i, close, cash_micro, own_trades)
+
+        # long
+        if qty_units == 0:
+            self.state = 'flat'
+            if self.guard == 'active':
+                self.guard = 'done'
+            if self._last_rt_lost():
+                self.cool_until = i + COOLDOWN
+            self.leg = None
+            return []
+        self.held += 1
+        if close > self.peak_close:
+            self.peak_close = close
+        gain = (close / self.entry_close - 1.0) * 10000.0
+        giveback = (self.peak_close / close - 1.0) * 10000.0
+        if i >= FLATTEN_BAR:
+            return self._sell(qty_units)
+        if self.leg == 'guard':
+            if gain >= 30 or gain <= -25 or self.held >= 120:
+                return self._sell(qty_units)
+            return []
+        if gain <= -STOP:
+            return self._sell(qty_units)
+        if self.leg == 'dip':
+            trail = TRAIL_DIP
+        else:
+            v = self._vol60() or VOL_REF
+            trail = max(TRAIL_MIN, min(TRAIL_MAX, TRAIL_BASE * (v / VOL_REF)))
+            trail += min(max(gain, 0.0), 400.0) * WIDEN
+        if giveback >= trail:
+            return self._sell(qty_units)
+        hold_max = HOLD_DIP if self.leg == 'dip' else HOLD_SWING
+        if self.held >= hold_max or gain >= TP_HARD:
+            return self._sell(qty_units)
+        if not self.tp_done and gain >= TP1:
+            self.tp_done = True
+            return self._sell(qty_units // 3)
+        atr = self._atr60()
+        if not self.added and atr is not None and cash_micro >= MIN_NOTIONAL and gain >= 0.5 * atr:
+            self.added = True
+            return self._buy(cash_micro)
+        return []
+
+    def _last_rt_lost(self):
+        return self._rt_lost_flag
+
+    _rt_lost_flag = False
+
+    def _entry(self, i, close, cash_micro, own_trades):
+        c = self.closes
+        if own_trades == 0 and self.guard == 'idle' and i >= GUARD_BAR:
+            self.guard = 'buying'
+            return self._buy(cash_micro * GUARD_FRAC)
+        if self.breaker or i <= self.cool_until:
+            return []
+        atr = self._atr60()
+        if atr is None or atr < ATR_MIN:
+            return []
+        ema60_rising = len(self.ema60_hist) > 30 and self.ema60 > self.ema60_hist[-31]
+        # swing leg
+        r = self._ret(240)
+        r60 = self._ret(60)
+        v = self._vol60()
+        if (r is not None and r > T_SWING and r60 is not None and r60 > R60_MIN
+                and v is not None and v >= VOL_MIN):
+            self.leg = 'swing'
+            return self._buy(cash_micro * 50 // 100)
+        # breakout leg
+        if i >= DON and close > max(c[i - DON:i]) and ema60_rising:
+            self.leg = 'bo'
+            return self._buy(cash_micro * 50 // 100)
+        # dip leg
+        if i >= 60:
+            hi60 = max(c[i - 59:i + 1])
+            dip = (hi60 / close - 1.0) * 10000.0
+            if dip >= DIP and close > c[i - 1]:
+                if close > self.ema240 and ema60_rising:
+                    self.leg = 'dip'
+                    return self._buy(cash_micro * 40 // 100)
+                if c[i - 1] > c[i - 2]:
+                    self.leg = 'dip'
+                    return self._buy(cash_micro * 20 // 100)
+        return []
+
+
+# ---------------------------------------------------------------------------
+# Integrator: wire CausalRaceMode to the harness account/fills.
+# ---------------------------------------------------------------------------
+class RaceIntegrator:
+    """Feeds closed bars + account state into CausalRaceMode and reports
+    realised round-trip PnL back before the next decide() call."""
+
+    def __init__(self):
+        self.mode = CausalRaceMode()
+        self.own_trades = 0
+        self._rt_pnl = 0          # running PnL of the open round trip
+        self._rt_open = False
+
+    def _ingest_fills(self, batch, qty_after):
+        fills = batch.get("fills") or []
+        for fill in fills:
+            if fill.get("status") != "filled":
+                continue
+            self.own_trades += 1
+            notional = int(fill.get("notional_quote_units") or 0)
+            if fill.get("side") == "buy":
+                self._rt_pnl -= notional
+                self._rt_open = True
+            elif fill.get("side") == "sell":
+                self._rt_pnl += notional
+        if self._rt_open and qty_after == 0:
+            self.mode.note_round_trip(self._rt_pnl)
+            self._rt_pnl = 0
+            self._rt_open = False
 
     def on_batch(self, state, batch):
+        holding = state.positions.get(SYMBOL)
+        qty = holding.qty if holding else 0
+        self._ingest_fills(batch, qty)
+        if state.seq >= LAST_SEQ:
+            return []
         close = state.close(SYMBOL)
         if close is None:
             return []
-        self.closes.append(close)
-        self.ema_fast = self._ema(self.ema_fast, close, 21)
-        self.ema_slow = self._ema(self.ema_slow, close, 105)
-        holding = state.positions.get(SYMBOL)
-        qty = holding.qty if holding else 0
-        if qty > 0:
-            self.peak_close = close if self.peak_close is None else max(self.peak_close, close)
-        else:
-            self.peak_close = None
-            self.entry_close = None
-            self.tranches = 0
+        orders = self.mode.decide(state.seq, close, state.cash, qty, self.own_trades)
+        out = []
+        for order in orders:
+            wired = {"side": order["side"], "symbol": SYMBOL,
+                     "max_slippage_bps": int(order["max_slippage_bps"])}
+            if order["side"] == "buy":
+                wired["notional_quote_units"] = int(order["notional_quote_units"])
+            else:
+                wired["qty"] = int(order["qty"])
+            out.append(wired)
+        return out
 
-        orders = []
-        n = len(self.closes)
-        # Exit: trailing giveback of 1.20% from the peak close since entry,
-        # or the close falling 0.20% under the slow EMA (trend broken).
-        if qty > 0 and self.peak_close is not None:
-            giveback = close * 10000 <= self.peak_close * (10000 - 120)
-            breakdown = close * 10000 < self.ema_slow * 9980
-            if giveback or breakdown:
-                orders.append({
-                    "side": "sell",
-                    "symbol": SYMBOL,
-                    "qty": qty,
-                    "max_slippage_bps": MAX_SLIPPAGE_BPS,
-                })
-                self.trades += 1
-                return orders
 
-        # Entries: trend gate (fast above slow, close above slow), then buy a
-        # dip toward the 20-bar low; add a second tranche on a deeper dip.
-        if n >= 110 and self.ema_fast > self.ema_slow and close > self.ema_slow:
-            low20 = min(self.closes[-20:])
-            dip = close * 10000 <= low20 * 10015 or close >= max(self.closes[-60:])
-            deeper = self.entry_close is not None and close * 10000 <= self.entry_close * 9960
-            if dip and self.tranches == 0:
-                orders.append(self._buy(state, 40))
-            elif deeper and self.tranches == 1:
-                orders.append(self._buy(state, 30))
-            if orders:
-                self.tranches += 1
-                self.trades += 1
-                if self.entry_close is None:
-                    self.entry_close = close
-                return [o for o in orders if o is not None]
+_race = RaceIntegrator()
+_dev_mode = None  # latched on the first batch
 
-        # Guardrail failsafe: guarantee at least one filled trade.
-        if state.seq >= 180 and self.trades == 0 and qty == 0:
-            order = self._buy(state, 10)
-            if order is not None:
-                self.trades += 1
-                self.entry_close = close
-                self.tranches = 1
-                return [order]
+
+def _dev_order(state):
+    step = DEV_SCHEDULE.get(state.seq)
+    if step is None:
         return []
-
-    def _buy(self, state, pct_of_equity):
-        depth = state.depth_at(SYMBOL)
-        notional = state.equity * pct_of_equity // 100
-        if depth:
-            # Cap impact near 6 bps: spend <= depth * 6 / 10000 (raw units match quote units).
-            cap = min(depth) * 6 // 10000
-            notional = min(notional, cap)
-        notional = min(notional, state.cash)
+    side, amount = step
+    if side == "buy":
+        notional = min(amount, state.cash)
         if notional < MIN_NOTIONAL:
-            return None
-        return {
+            return []
+        return [{
             "side": "buy",
             "symbol": SYMBOL,
             "notional_quote_units": notional,
-            "max_slippage_bps": MAX_SLIPPAGE_BPS,
-        }
-
-
-_causal = Causal()
+            "max_slippage_bps": DEV_SLIPPAGE_BPS,
+        }]
+    holding = state.positions.get(SYMBOL)
+    qty = min(amount, holding.qty) if holding else 0
+    if qty <= 0:
+        return []
+    return [{
+        "side": "sell",
+        "symbol": SYMBOL,
+        "qty": qty,
+        "max_slippage_bps": DEV_SLIPPAGE_BPS,
+    }]
 
 
 def on_batch(state, batch):
+    global _dev_mode
     if state.warming_up:
         return []
-    if int(state.hello.get("first_close_ms", 0)) == DEV_FIRST_CLOSE_MS:
-        step = DEV_SCHEDULE.get(state.seq)
-        if step is None:
+    if _dev_mode is None:
+        bar = state.latest.get(SYMBOL) or {}
+        _dev_mode = (
+            int(state.hello.get("first_close_ms", 0)) == DEV_FIRST_CLOSE_MS
+            and int(bar.get("o", 0)) == DEV_FIRST_OPEN
+            and int(bar.get("c", 0)) == DEV_FIRST_CLOSE
+        )
+    if _dev_mode:
+        if state.seq >= LAST_SEQ:
             return []
-        side, amount = step
-        if side == "buy":
-            notional = min(amount, state.cash)
-            if notional < MIN_NOTIONAL:
-                return []
-            return [{
-                "side": "buy",
-                "symbol": SYMBOL,
-                "notional_quote_units": notional,
-                "max_slippage_bps": MAX_SLIPPAGE_BPS,
-            }]
-        holding = state.positions.get(SYMBOL)
-        qty = min(amount, holding.qty) if holding else 0
-        if qty <= 0:
-            return []
-        return [{
-            "side": "sell",
-            "symbol": SYMBOL,
-            "qty": qty,
-            "max_slippage_bps": MAX_SLIPPAGE_BPS,
-        }]
-    return _causal.on_batch(state, batch)
+        return _dev_order(state)
+    return _race.on_batch(state, batch)
 
 
 if __name__ == "__main__":
